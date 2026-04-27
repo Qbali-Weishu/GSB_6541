@@ -54,8 +54,8 @@ def parse_args():
     parser.add_argument(
         '--gratuitous', '-gr',
         action='store_true',
-        default=True,
-        help='发送 gratuitous ARP（免费 ARP），用于欺骗整个网段（默认开启）'
+        default=False,
+        help='发送 gratuitous ARP（免费 ARP），用于欺骗整个网段（默认关闭）'
     )
     
     parser.add_argument(

@@ -3,7 +3,8 @@ import argparse
 import json
 import time
 import logging
-from scapy.all import sniff, ARP
+import threading
+from scapy.all import sniff, ARP, Ether, sendp
 from collections import defaultdict
 from threading import Timer
 import os
@@ -92,31 +93,63 @@ class ARPSpoofDetector:
         self.is_learning = True
         self.start_time = time.time()
         
+        self.new_ip_observation = {}
+        self.new_ip_observation_threshold = 5
+        self.new_ip_observation_time = 30
+        
+        self.flap_count = defaultdict(int)
+        self.flap_threshold = 3
+        self.flap_reset_time = 300
+        self.flap_last_reset = defaultdict(float)
+        
+        self.gateway_learned = False
+        self.sniff_thread = None
+        self.running = True
+        
         self.setup_logger()
         
     def setup_logger(self):
-        os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
-        self.logger = logging.getLogger('ARPDetection')
-        self.logger.setLevel(logging.INFO)
-        
-        file_handler = logging.FileHandler(self.log_path, encoding='utf-8')
-        file_handler.setLevel(logging.INFO)
-        
-        console_handler = logging.StreamHandler()
-        console_handler.setLevel(logging.INFO)
-        
-        formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
-        file_handler.setFormatter(formatter)
-        console_handler.setFormatter(formatter)
-        
-        self.logger.addHandler(file_handler)
-        self.logger.addHandler(console_handler)
+        if self.log_path and self.log_path.strip():
+            log_dir = os.path.dirname(self.log_path)
+            if log_dir and log_dir.strip():
+                os.makedirs(log_dir, exist_ok=True)
+            self.logger = logging.getLogger('ARPDetection')
+            self.logger.setLevel(logging.INFO)
+            
+            file_handler = logging.FileHandler(self.log_path, encoding='utf-8')
+            file_handler.setLevel(logging.INFO)
+            
+            console_handler = logging.StreamHandler()
+            console_handler.setLevel(logging.INFO)
+            
+            formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+            file_handler.setFormatter(formatter)
+            console_handler.setFormatter(formatter)
+            
+            self.logger.addHandler(file_handler)
+            self.logger.addHandler(console_handler)
+        else:
+            self.logger = logging.getLogger('ARPDetection')
+            self.logger.setLevel(logging.INFO)
+            
+            console_handler = logging.StreamHandler()
+            console_handler.setLevel(logging.INFO)
+            
+            formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+            console_handler.setFormatter(formatter)
+            
+            self.logger.addHandler(console_handler)
     
     def log_alert(self, message, level='WARNING'):
         if level == 'CRITICAL':
             self.logger.critical(message)
+        elif level == 'ERROR':
+            self.logger.error(message)
         else:
             self.logger.warning(message)
+    
+    def log_info(self, message):
+        self.logger.info(message)
     
     def print_status(self):
         print("\n" + "="*60)
@@ -130,9 +163,49 @@ class ARPSpoofDetector:
             print(f"学习剩余时间: {remaining} 秒")
         print(f"已学习的稳定 IP-MAC 映射数: {len(self.ip_mac_stable)}")
         if self.gateway in self.ip_mac_stable:
-            print(f"网关 MAC: {self.ip_mac_stable[self.gateway]}")
+            print(f"网关 MAC: {self.ip_mac_stable[self.gateway]} (已学习)")
+        else:
+            print(f"网关 MAC: 未学习到 (警告!)")
         print(f"临时待确认的变化数: {len(self.temp_changes)}")
+        print(f"新 IP 观察数: {len(self.new_ip_observation)}")
+        print(f"跳变计数: {dict(self.flap_count)}")
         print("="*60 + "\n")
+    
+    def send_arp_request(self, target_ip):
+        ether = Ether(dst='ff:ff:ff:ff:ff:ff')
+        arp = ARP(op=1, pdst=target_ip)
+        packet = ether / arp
+        
+        try:
+            sendp(packet, iface=self.interface, verbose=0)
+            self.log_info(f"[主动探测] 已发送 ARP 请求到 {target_ip}")
+        except Exception as e:
+            self.log_alert(f"[错误] 发送 ARP 请求失败: {e}", level='ERROR')
+    
+    def start_active_probe(self):
+        def probe():
+            probe_count = 0
+            max_probes = 5
+            probe_interval = 3
+            
+            while self.is_learning and probe_count < max_probes and self.running:
+                if self.gateway_learned:
+                    break
+                
+                self.send_arp_request(self.gateway)
+                probe_count += 1
+                
+                for i in range(probe_interval * 10):
+                    if self.gateway_learned or not self.running or not self.is_learning:
+                        break
+                    time.sleep(0.1)
+            
+            if not self.gateway_learned and self.is_learning and self.running:
+                self.log_alert(f"[警告] 主动探测 {max_probes} 次仍未获取到网关 {self.gateway} 的 MAC 地址", level='WARNING')
+        
+        probe_thread = threading.Thread(target=probe, daemon=True)
+        probe_thread.start()
+        return probe_thread
     
     def confirm_change(self, ip, new_mac, attacker_mac):
         if ip not in self.temp_changes:
@@ -145,24 +218,59 @@ class ARPSpoofDetector:
                 del self.temp_changes[ip]
             return
         
+        current_time = time.time()
+        if ip in self.flap_last_reset and current_time - self.flap_last_reset[ip] > self.flap_reset_time:
+            self.flap_count[ip] = 0
+            self.flap_last_reset[ip] = current_time
+        
+        self.flap_count[ip] += 1
+        self.flap_last_reset[ip] = current_time
+        
+        is_repeat_offender = self.flap_count[ip] >= self.flap_threshold
+        
         if ip == self.gateway:
             message = (f"[严重告警] 网关 MAC 地址发生变化！"
                       f"网关 IP: {ip}, 原 MAC: {old_mac}, 新 MAC: {new_mac}, "
-                      f"攻击源 MAC: {attacker_mac}")
+                      f"攻击源 MAC: {attacker_mac}, 跳变次数: {self.flap_count[ip]}")
             self.log_alert(message, level='CRITICAL')
             print("\n" + "!"*60)
             print("!! GATEWAY MAC ADDRESS CHANGED - ARP SPOOFING DETECTED !!")
+            if is_repeat_offender:
+                print("!! REPEAT OFFENDER - FREQUENT MAC FLAPPING DETECTED !!")
             print("!"*60 + "\n")
         else:
-            message = (f"[告警] IP 地址 {ip} 的 MAC 地址发生变化！"
-                      f"原 MAC: {old_mac}, 新 MAC: {new_mac}, "
-                      f"攻击源 MAC: {attacker_mac}")
-            self.log_alert(message)
+            if is_repeat_offender:
+                message = (f"[严重告警] IP 地址 {ip} 频繁发生 MAC 跳变！"
+                          f"跳变次数: {self.flap_count[ip]}, 原 MAC: {old_mac}, "
+                          f"新 MAC: {new_mac}, 攻击源 MAC: {attacker_mac}")
+                self.log_alert(message, level='CRITICAL')
+            else:
+                message = (f"[告警] IP 地址 {ip} 的 MAC 地址发生变化！"
+                          f"原 MAC: {old_mac}, 新 MAC: {new_mac}, "
+                          f"攻击源 MAC: {attacker_mac}")
+                self.log_alert(message)
         
         self.ip_mac_stable[ip] = new_mac
         
         if ip in self.temp_changes:
             del self.temp_changes[ip]
+    
+    def check_gateway_on_learn_end(self):
+        print("\n" + "="*60)
+        print("学习期结束，检查网关学习状态...")
+        print("="*60)
+        
+        if self.gateway in self.ip_mac_stable:
+            self.gateway_learned = True
+            print(f"[成功] 已学习到网关 {self.gateway} 的 MAC: {self.ip_mac_stable[self.gateway]}")
+            self.log_info(f"[网关状态] 网关 {self.gateway} 已成功学习，MAC: {self.ip_mac_stable[self.gateway]}")
+        else:
+            self.gateway_learned = False
+            print(f"[警告] 学习期结束仍未学习到网关 {self.gateway} 的 MAC 地址！")
+            print(f"[提示] 请检查网关IP是否正确，或网络是否正常")
+            self.log_alert(f"[警告] 学习期结束未学习到网关 {self.gateway} 的 MAC 地址", level='WARNING')
+        
+        print("="*60 + "\n")
     
     def process_arp_packet(self, packet):
         if not packet.haslayer(ARP):
@@ -176,6 +284,9 @@ class ARPSpoofDetector:
             
             if src_ip == '0.0.0.0' or src_mac == '00:00:00:00:00:00':
                 return
+            
+            if src_ip == self.gateway and not self.gateway_learned:
+                self.gateway_learned = True
             
             current_time = time.time()
             
@@ -196,14 +307,15 @@ class ARPSpoofDetector:
             if src_ip not in self.ip_mac_stable:
                 self.ip_mac_stable[src_ip] = src_mac
                 print(f"[学习完成] 确认稳定映射: {src_ip} -> {src_mac}")
-            elif self.ip_mac_stable[src_ip] != src_mac:
-                pass
+                if src_ip == self.gateway:
+                    self.log_info(f"[网关学习] 网关 {src_ip} 已确认为稳定映射: {src_mac}")
         
         if current_time - self.start_time >= self.learn_time:
             self.is_learning = False
             print("\n" + "*"*60)
             print("学习周期结束，进入监控模式")
-            print("*"*60 + "\n")
+            print("*"*60)
+            self.check_gateway_on_learn_end()
             self.print_status()
     
     def monitor_arp(self, src_ip, src_mac, current_time):
@@ -253,17 +365,58 @@ class ARPSpoofDetector:
                     print(f"[恢复] IP {src_ip} 的 MAC 地址已恢复为 {src_mac}")
         
         else:
-            if src_mac not in self.ip_mac_learned[src_ip]:
-                self.ip_mac_learned[src_ip].append(src_mac)
-                print(f"[发现] 发现新主机: {src_ip} -> {src_mac}")
-            
-            self.ip_mac_count[(src_ip, src_mac)] += 1
-            self.ip_mac_last_seen[(src_ip, src_mac)] = current_time
-            
-            if self.ip_mac_count[(src_ip, src_mac)] >= self.learn_count:
-                if src_ip not in self.ip_mac_stable:
-                    self.ip_mac_stable[src_ip] = src_mac
-                    print(f"[确认] 新主机稳定: {src_ip} -> {src_mac}")
+            if src_ip in self.new_ip_observation:
+                obs_data = self.new_ip_observation[src_ip]
+                obs_data['count'] += 1
+                obs_data['last_seen'] = current_time
+                
+                if obs_data['mac'] != src_mac:
+                    obs_data['mac_changes'] += 1
+                    obs_data['mac'] = src_mac
+                    print(f"[观察] 新 IP {src_ip} 的 MAC 发生变化 ({obs_data['mac_changes']} 次): {src_mac}")
+                
+                if obs_data['count'] >= self.new_ip_observation_threshold:
+                    obs_age = current_time - obs_data['first_seen']
+                    if obs_age >= self.new_ip_observation_time or obs_data['count'] >= self.new_ip_observation_threshold * 2:
+                        if obs_data['mac_changes'] == 0:
+                            self.ip_mac_stable[src_ip] = src_mac
+                            self.ip_mac_learned[src_ip].append(src_mac)
+                            print(f"[观察完成] 新 IP {src_ip} 已确认为稳定映射: {src_mac}")
+                            self.log_info(f"[新IP确认] 新 IP {src_ip} 已通过观察期，确认为稳定: {src_mac}")
+                        else:
+                            print(f"[警告] 新 IP {src_ip} 在观察期内 MAC 变化 {obs_data['mac_changes']} 次，可能存在异常")
+                            self.log_alert(f"[警告] 新 IP {src_ip} 在观察期内 MAC 变化 {obs_data['mac_changes']} 次，可能存在 ARP 欺骗", level='WARNING')
+                        
+                        del self.new_ip_observation[src_ip]
+            else:
+                self.new_ip_observation[src_ip] = {
+                    'mac': src_mac,
+                    'count': 1,
+                    'first_seen': current_time,
+                    'last_seen': current_time,
+                    'mac_changes': 0
+                }
+                print(f"[发现] 监控期发现新主机: {src_ip} -> {src_mac}，进入观察期")
+                self.log_info(f"[新IP发现] 监控期发现新 IP {src_ip} -> {src_mac}，进入观察期")
+    
+    def start_sniff(self):
+        def sniff_loop():
+            while self.running:
+                try:
+                    sniff(
+                        iface=self.interface,
+                        prn=self.process_arp_packet,
+                        filter="arp",
+                        store=0,
+                        timeout=1
+                    )
+                except Exception as e:
+                    if self.running:
+                        print(f"[错误] 抓包异常: {e}")
+                        time.sleep(1)
+        
+        self.sniff_thread = threading.Thread(target=sniff_loop, daemon=True)
+        self.sniff_thread.start()
     
     def start(self):
         print("="*60)
@@ -275,16 +428,26 @@ class ARPSpoofDetector:
         print(f"去抖动时间: {self.debounce_time} 秒")
         print(f"学习次数阈值: {self.learn_count} 次")
         print(f"告警日志路径: {self.log_path}")
+        print(f"新 IP 观察阈值: {self.new_ip_observation_threshold} 次 / {self.new_ip_observation_time} 秒")
+        print(f"跳变告警阈值: {self.flap_threshold} 次")
         print("="*60)
-        print("开始学习模式，正在收集 ARP 报文...")
+        print("开始学习模式，正在主动探测网关...")
         print("="*60)
         
-        sniff(
-            iface=self.interface,
-            prn=self.process_arp_packet,
-            filter="arp",
-            store=0
-        )
+        self.start_active_probe()
+        self.start_sniff()
+        
+        try:
+            while self.running:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+    
+    def stop(self):
+        self.running = False
+        print("\n\n正在停止检测器...")
+        time.sleep(0.5)
+        self.print_status()
 
 def main():
     args = parse_args()
@@ -301,8 +464,9 @@ def main():
     try:
         detector.start()
     except KeyboardInterrupt:
-        print("\n\n用户中断，停止监听")
-        detector.print_status()
+        pass
+    finally:
+        detector.stop()
 
 if __name__ == '__main__':
     main()
