@@ -11,6 +11,11 @@
       "default": "192.168.1.1"
     },
     {
+      "keyword": "--gateway-mac",
+      "desc": "手动指定网关 MAC 地址（如 aa:bb:cc:dd:ee:ff），如果学习期没学到网关则使用此值",
+      "default": ""
+    },
+    {
       "keyword": "--learn-time",
       "desc": "学习周期（秒），在此期间学习所有 IP-MAC 映射关系并确认为稳定",
       "default": "300"
@@ -26,9 +31,19 @@
       "default": "10"
     },
     {
+      "keyword": "--max-debounce-time",
+      "desc": "最大去抖动延迟（秒），同一IP持续变化超过此时间直接告警，防止一直重置计时器",
+      "default": "30"
+    },
+    {
       "keyword": "--learn-count",
       "desc": "学习次数阈值，同一 IP-MAC 映射需要出现多少次才确认为稳定",
       "default": "3"
+    },
+    {
+      "keyword": "--probe-interval",
+      "desc": "主动探测网关的间隔时间（秒），直到学到网关为止",
+      "default": "10"
     }
   ]
 }
